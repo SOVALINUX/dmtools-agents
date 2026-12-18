@@ -21,6 +21,8 @@ const scmModule = require('./common/scm.js');
 const autoStart = require('./common/autoStart.js');
 const tokenUsageComment = require('./common/tokenUsageComment.js');
 const outputFiles = require('./common/outputFiles.js');
+const questionsComment = require('./common/questionsComment.js');
+const recommendation = require('./common/questionRecommendation.js');
 
 // Tracker-agnostic ticket operations (jira / ado / github) — created lazily per action() run.
 var trackersModule = require('./common/trackers.js');
@@ -346,14 +348,6 @@ function assertAllQuestionsCreated(createdTickets, ticketKey) {
 }
 
 /**
- * The "Recommended Decision" section of a question description (Jira wiki or markdown bold), or ''.
- */
-function extractRecommendedDecision(description) {
-    var match = /Recommended Decision\W*([\s\S]*)$/i.exec(description || '');
-    return match ? match[1].trim() : '';
-}
-
-/**
  * One parent-ticket comment that lists every created question with its recommended answer, so the plan
  * is readable in one place. The sub-tasks stay the place to answer.
  */
@@ -362,7 +356,7 @@ function buildQuestionsSummary(questions, createdTickets) {
         'Each question is a sub-task. Answer or change the recommendation there.', ''];
     questions.forEach(function (entry, i) {
         var created = createdTickets[i] || {};
-        var recommended = extractRecommendedDecision(outputFiles.readDescriptionFile(entry.description, ''));
+        var recommended = recommendation.extract(outputFiles.readDescriptionFile(entry.description, ''));
         lines.push('*' + (i + 1) + '. ' + (created.key ? created.key + ': ' : '') + ensureQPrefix(entry.summary || '') + '*');
         lines.push(recommended ? 'Recommended: ' + recommended : '_No recommendation found in the question._');
         lines.push('');
@@ -385,6 +379,21 @@ function postQuestionsSummary(customParams, projectConfig, agentId, ticketKey, q
     } catch (error) {
         console.warn('Could not post the questions summary comment on ' + ticketKey + ':', error);
     }
+}
+
+/**
+ * Questions-as-comment mode: one comment with every question (full description incl. the
+ * recommended decision) instead of sub-tasks. Fatal on failure: the questions would be lost.
+ */
+function postQuestionsAsComment(ticketKey, questions, answeredLabel) {
+    var items = questions.map(function (entry) {
+        return {
+            title: ensureQPrefix(entry.summary || ''),
+            body: outputFiles.readDescriptionFile(entry.description, '')
+        };
+    });
+    if (items.length) getTracker().postComment(ticketKey, questionsComment.buildQuestionsComment(items, answeredLabel));
+    return [];
 }
 
 /**
@@ -536,10 +545,16 @@ function action(params) {
         }
 
         // 2. Create question subtasks
-        var createdTickets = createQuestionSubtasks(questions, ticketKey, projectKey,
-            Object.assign({}, jiraConfig, { labels: labels }), priorityMap);
+        recommendation.assertAll(questions, function (entry) {
+            return outputFiles.readDescriptionFile(entry.description, '');
+        });
+        var commentMode = questionsComment.isCommentMode(projectConfig);
+        var createdTickets = commentMode
+            ? postQuestionsAsComment(ticketKey, questions, questionsComment.answeredLabel(projectConfig))
+            : createQuestionSubtasks(questions, ticketKey, projectKey,
+                Object.assign({}, jiraConfig, { labels: labels }), priorityMap);
         assertAllQuestionsCreated(createdTickets, ticketKey);
-        postQuestionsSummary(customParams, projectConfig, agentId, ticketKey, questions, createdTickets);
+        if (!commentMode) postQuestionsSummary(customParams, projectConfig, agentId, ticketKey, questions, createdTickets);
 
         // 3-8. Parent labels, initiator assignment, PO Review stage, WIP cleanup,
         //      optional question-answer auto-start, token usage comments.
@@ -578,7 +593,7 @@ if (typeof module !== 'undefined' && module.exports) {
         bootstrapCustomParams: bootstrapCustomParams,
         handleFatalCliError: handleFatalCliError,
         createQuestionSubtasks: createQuestionSubtasks,
-        extractRecommendedDecision: extractRecommendedDecision,
+        extractRecommendedDecision: recommendation.extract,
         buildQuestionsSummary: buildQuestionsSummary,
         postQuestionsSummary: postQuestionsSummary,
         assertAllQuestionsCreated: assertAllQuestionsCreated,
